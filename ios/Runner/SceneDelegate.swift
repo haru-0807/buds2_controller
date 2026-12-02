@@ -86,7 +86,7 @@ class BudsBluetoothManager: NSObject, CBCentralManagerDelegate, CBPeripheralDele
   func centralManager(
     _ central: CBCentralManager,
     didDiscover peripheral: CBPeripheral,
-    advertisementData: [String: Any],
+    advertisementData: [String : Any],
     rssi RSSI: NSNumber
   ) {
     if let name = peripheral.name, name.contains("Buds2") {
@@ -121,8 +121,6 @@ class BudsBluetoothManager: NSObject, CBCentralManagerDelegate, CBPeripheralDele
     }
   }
 
-  // Galaxy Buds2 プロトコルパケット構築
-  // [SOM: 0xFD] [Type/Length: 2bytes] [MsgID: 1byte] [Payload...] [CRC16: 2bytes] [EOM: 0xDD]
   private func buildBudsPacket(msgId: UInt8, payload: [UInt8]) -> Data {
     var body: [UInt8] = [msgId] + payload
     let crc = crc16CCITT(data: body)
@@ -141,14 +139,12 @@ class BudsBluetoothManager: NSObject, CBCentralManagerDelegate, CBPeripheralDele
   }
 
   func sendEQPacket(preset: UInt8) -> String {
-    // 0x86 = EQUALIZER (0:標準, 1:低音強調, 2:ソフト, 3:ダイナミック, 4:クリア, 5:高音強調)
     let packet = buildBudsPacket(msgId: 0x86, payload: [preset])
     writeToBuds(data: packet)
     return packet.map { String(format: "%02X", $0) }.joined(separator: " ")
   }
 
   func sendNoiseControlPacket(mode: UInt8) -> String {
-    // 0x78 = SET_NOISE_CONTROLS (0:オフ, 1:ANCオン, 2:外音取り込み)
     let packet = buildBudsPacket(msgId: 0x78, payload: [mode])
     writeToBuds(data: packet)
     return packet.map { String(format: "%02X", $0) }.joined(separator: " ")
@@ -156,4 +152,25 @@ class BudsBluetoothManager: NSObject, CBCentralManagerDelegate, CBPeripheralDele
 
   private func writeToBuds(data: Data) {
     guard let peripheral = connectedPeripheral, let char = writeCharacteristic else {
-      print
+      print("未接続のためパケット生成のみ実行")
+      return
+    }
+    let type: CBCharacteristicWriteType = char.properties.contains(.write) ? .withResponse : .withoutResponse
+    peripheral.writeValue(data, for: char, type: type)
+  }
+
+  private func crc16CCITT(data: [UInt8]) -> UInt16 {
+    var crc: UInt16 = 0
+    for byte in data {
+      crc ^= UInt16(byte) << 8
+      for _ in 0..<8 {
+        if (crc & 0x8000) != 0 {
+          crc = (crc << 1) ^ 0x1021
+        } else {
+          crc <<= 1
+        }
+      }
+    }
+    return crc
+  }
+}
