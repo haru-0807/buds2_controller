@@ -1,6 +1,7 @@
 import Flutter
 import UIKit
 import CoreBluetooth
+import ExternalAccessory
 
 class SceneDelegate: FlutterSceneDelegate {
   private var budsManager: BudsBluetoothManager?
@@ -29,14 +30,14 @@ class SceneDelegate: FlutterSceneDelegate {
 
       switch call.method {
       case "scanAndConnect":
-        manager.startScan { status in
+        manager.diagnoseAndConnect { status in
           result(status)
         }
       case "setEQ":
         if let args = call.arguments as? [String: Any],
            let presetIndex = args["preset"] as? Int {
           let hexDump = manager.sendEQPacket(preset: UInt8(presetIndex))
-          result("EQ送信完了 (Preset: \(presetIndex)) -> \(hexDump)")
+          result("EQ送信 (Preset: \(presetIndex)) -> \(hexDump)")
         } else {
           result(FlutterError(code: "INVALID_ARGS", message: "presetが必要です", details: nil))
         }
@@ -44,7 +45,7 @@ class SceneDelegate: FlutterSceneDelegate {
         if let args = call.arguments as? [String: Any],
            let mode = args["mode"] as? Int {
           let hexDump = manager.sendNoiseControlPacket(mode: UInt8(mode))
-          result("ANC切替送信完了 (Mode: \(mode)) -> \(hexDump)")
+          result("ANC送信 (Mode: \(mode)) -> \(hexDump)")
         } else {
           result(FlutterError(code: "INVALID_ARGS", message: "modeが必要です", details: nil))
         }
@@ -59,29 +60,68 @@ class BudsBluetoothManager: NSObject, CBCentralManagerDelegate, CBPeripheralDele
   private var centralManager: CBCentralManager!
   private var connectedPeripheral: CBPeripheral?
   private var writeCharacteristic: CBCharacteristic?
+  private var discoveredNames: [String] = []
+
+  // Samsung Galaxy Buds / Generic Access 関連のサービスUUID候補
+  private let targetServiceUUIDs: [CBUUID] = [
+    CBUUID(string: "1800"), // Generic Access
+    CBUUID(string: "180A"), // Device Information
+    CBUUID(string: "180F"), // Battery Service
+    CBUUID(string: "FE60"), // Samsung
+    CBUUID(string: "FE61"), // Samsung
+    CBUUID(string: "00001101-0000-1000-8000-00805F9B34FB") // SPP
+  ]
 
   override init() {
     super.init()
     centralManager = CBCentralManager(delegate: self, queue: nil)
   }
 
-  func startScan(completion: @escaping (String) -> Void) {
-    if centralManager.state == .poweredOn {
-      centralManager.scanForPeripherals(
-        withServices: nil,
-        options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
-      )
-      completion("スキャン開始... Buds2を探しています")
-    } else {
-      completion("Bluetoothがオフか権限がありません (state: \(centralManager.state.rawValue))")
+  func diagnoseAndConnect(completion: @escaping (String) -> Void) {
+    guard centralManager.state == .poweredOn else {
+      completion("Bluetooth未起動 (state: \(centralManager.state.rawValue))")
+      return
+    }
+
+    var logs: [String] = []
+
+    // 1. ExternalAccessory (Classic SPP) の接続済み機器を確認
+    let eaAccessories = EAAccessoryManager.shared().connectedAccessories
+    logs.append("[EAアクセサリ数]: \(eaAccessories.count)")
+    for acc in eaAccessories {
+      logs.append(" - EA: \(acc.name) / Protocols: \(acc.protocolStrings)")
+    }
+
+    // 2. CoreBluetooth でシステム接続済みのデバイスを取得
+    let connected = centralManager.retrieveConnectedPeripherals(withServices: targetServiceUUIDs)
+    logs.append("[BLE接続済取得数]: \(connected.count)")
+    for p in connected {
+      let name = p.name ?? "名称なし"
+      logs.append(" - BLE接続済: \(name) (\(p.identifier.uuidString.prefix(8)))")
+      if name.localizedCaseInsensitiveContains("Buds") {
+        connectedPeripheral = p
+        p.delegate = self
+        centralManager.connect(p, options: nil)
+        logs.append("   -> Buds2を検出！サービス探索開始")
+      }
+    }
+
+    // 3. 周囲のBLEアドバタイズも同時に3秒間スキャン
+    discoveredNames.removeAll()
+    centralManager.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
+
+    DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+      guard let self = self else { return }
+      self.centralManager.stopScan()
+      logs.append("[周辺BLE検出数]: \(self.discoveredNames.count)")
+      if !self.discoveredNames.isEmpty {
+        logs.append(" - 周辺: \(self.discoveredNames.joined(separator: ", "))")
+      }
+      completion(logs.joined(separator: "\n"))
     }
   }
 
-  func centralManagerDidUpdateState(_ central: CBCentralManager) {
-    if central.state == .poweredOn {
-      print("Bluetooth Powered On")
-    }
-  }
+  func centralManagerDidUpdateState(_ central: CBCentralManager) {}
 
   func centralManager(
     _ central: CBCentralManager,
@@ -89,7 +129,11 @@ class BudsBluetoothManager: NSObject, CBCentralManagerDelegate, CBPeripheralDele
     advertisementData: [String : Any],
     rssi RSSI: NSNumber
   ) {
-    if let name = peripheral.name, name.contains("Buds2") {
+    let name = peripheral.name ?? (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? "Unknown"
+    if name != "Unknown" && !discoveredNames.contains(name) {
+      discoveredNames.append(name)
+    }
+    if name.localizedCaseInsensitiveContains("Buds") && connectedPeripheral == nil {
       centralManager.stopScan()
       connectedPeripheral = peripheral
       peripheral.delegate = self
@@ -140,23 +184,25 @@ class BudsBluetoothManager: NSObject, CBCentralManagerDelegate, CBPeripheralDele
 
   func sendEQPacket(preset: UInt8) -> String {
     let packet = buildBudsPacket(msgId: 0x86, payload: [preset])
-    writeToBuds(data: packet)
-    return packet.map { String(format: "%02X", $0) }.joined(separator: " ")
+    let status = writeToBuds(data: packet)
+    let hex = packet.map { String(format: "%02X", $0) }.joined(separator: " ")
+    return "\(status) | \(hex)"
   }
 
   func sendNoiseControlPacket(mode: UInt8) -> String {
     let packet = buildBudsPacket(msgId: 0x78, payload: [mode])
-    writeToBuds(data: packet)
-    return packet.map { String(format: "%02X", $0) }.joined(separator: " ")
+    let status = writeToBuds(data: packet)
+    let hex = packet.map { String(format: "%02X", $0) }.joined(separator: " ")
+    return "\(status) | \(hex)"
   }
 
-  private func writeToBuds(data: Data) {
+  private func writeToBuds(data: Data) -> String {
     guard let peripheral = connectedPeripheral, let char = writeCharacteristic else {
-      print("未接続のためパケット生成のみ実行")
-      return
+      return "未接続(Characteristicなし)"
     }
     let type: CBCharacteristicWriteType = char.properties.contains(.write) ? .withResponse : .withoutResponse
     peripheral.writeValue(data, for: char, type: type)
+    return "書込実行(\(char.uuid.uuidString))"
   }
 
   private func crc16CCITT(data: [UInt8]) -> UInt16 {
