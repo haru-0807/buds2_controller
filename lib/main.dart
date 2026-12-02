@@ -33,7 +33,7 @@ class ControllerScreen extends StatefulWidget {
 class _ControllerScreenState extends State<ControllerScreen> {
   static const platform = MethodChannel('com.haruto.buds2/control');
 
-  String _statusLog = '待機中（Buds2をiPhoneに接続してからスキャン）';
+  String _statusLog = '待機中（Buds2を耳に装着して検索・接続を押す）';
   int _selectedEq = 0;
   int _selectedAnc = 1;
 
@@ -46,10 +46,24 @@ class _ControllerScreenState extends State<ControllerScreen> {
     '高音強調 (Treble Boost)',
   ];
 
+  @override
+  void initState() {
+    super.initState();
+    platform.setMethodCallHandler((call) async {
+      if (call.method == 'onLog') {
+        setState(() {
+          _statusLog = call.arguments as String? ?? '';
+        });
+      }
+    });
+  }
+
   Future<void> _scanAndConnect() async {
     try {
       final res = await platform.invokeMethod<String>('scanAndConnect');
-      setState(() => _statusLog = res ?? '応答なし');
+      if (res != null && _statusLog.startsWith('待機中')) {
+        setState(() => _statusLog = res);
+      }
     } on PlatformException catch (e) {
       setState(() => _statusLog = 'エラー: ${e.message}');
     }
@@ -93,7 +107,6 @@ class _ControllerScreenState extends State<ControllerScreen> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            // 接続ボタン & ステータスログ
             ElevatedButton.icon(
               onPressed: _scanAndConnect,
               icon: const Icon(Icons.bluetooth),
@@ -104,19 +117,21 @@ class _ControllerScreenState extends State<ControllerScreen> {
             ),
             const SizedBox(height: 12),
             Container(
+              height: 140,
               padding: const EdgeInsets.all(12),
               decoration: BoxDecoration(
-                color: Colors.black45,
+                color: Colors.black54,
                 borderRadius: BorderRadius.circular(8),
               ),
-              child: Text(
-                _statusLog,
-                style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+              child: SingleChildScrollView(
+                child: Text(
+                  _statusLog,
+                  style: const TextStyle(fontFamily: 'monospace', fontSize: 11),
+                ),
               ),
             ),
-            const SizedBox(height: 24),
+            const SizedBox(height: 20),
 
-            // ノイズコントロール
             const Text('ノイズコントロール', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
             const SizedBox(height: 8),
             SegmentedButton<int>(
@@ -128,9 +143,8 @@ class _ControllerScreenState extends State<ControllerScreen> {
               selected: {_selectedAnc},
               onSelectionChanged: (set) => _setAnc(set.first),
             ),
-            const SizedBox(height: 24),
+            const SizedBox(height: 20),
 
-            // イコライザー
             const Text('イコライザー (EQ)', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
             const SizedBox(height: 8),
             Expanded(
@@ -146,7 +160,7 @@ class _ControllerScreenState extends State<ControllerScreen> {
                   final isSelected = _selectedEq == index;
                   return FilledButton.tonal(
                     style: FilledButton.styleFrom(
-                      backgroundColor: isSelected ? Colors.tealAccent.withOpacity(0.3) : null,
+                      backgroundColor: isSelected ? Colors.tealAccent.withValues(alpha: 0.3) : null,
                       side: isSelected ? const BorderSide(color: Colors.tealAccent, width: 2) : null,
                     ),
                     onPressed: () => _setEq(index),

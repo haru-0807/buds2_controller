@@ -4,7 +4,7 @@ import CoreBluetooth
 import ObjectiveC.runtime
 
 class SceneDelegate: FlutterSceneDelegate {
-  private var budsManager: BudsClassicAndBleManager?
+  private var budsManager: BudsRealtimeManager?
 
   override func scene(
     _ scene: UIScene,
@@ -23,16 +23,15 @@ class SceneDelegate: FlutterSceneDelegate {
       binaryMessenger: controller.binaryMessenger
     )
 
-    budsManager = BudsClassicAndBleManager()
+    budsManager = BudsRealtimeManager(channel: channel)
 
     channel.setMethodCallHandler { [weak self] (call: FlutterMethodCall, result: @escaping FlutterResult) in
       guard let self = self, let manager = self.budsManager else { return }
 
       switch call.method {
       case "scanAndConnect":
-        manager.inspectClassicAndBle { logOutput in
-          result(logOutput)
-        }
+        manager.startConnectionFlow()
+        result("探索・接続プロセス開始...")
       case "setEQ":
         if let args = call.arguments as? [String: Any],
            let presetIndex = args["preset"] as? Int {
@@ -56,20 +55,31 @@ class SceneDelegate: FlutterSceneDelegate {
   }
 }
 
-class BudsClassicAndBleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
+class BudsRealtimeManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
+  private let channel: FlutterMethodChannel
   private var centralManager: CBCentralManager!
   private var connectedPeripheral: CBPeripheral?
   private var writeCharacteristics: [CBCharacteristic] = []
   private var btManagerInstance: AnyObject?
-  private var logs: [String] = []
+  private var logBuffer: [String] = []
 
-  override init() {
+  init(channel: FlutterMethodChannel) {
+    self.channel = channel
     super.init()
     centralManager = CBCentralManager(delegate: self, queue: nil)
     loadPrivateBluetoothManager()
   }
 
-  // iOSのプライベートフレームワーク BluetoothManager.framework を動的ロード
+  private func pushLog(_ line: String) {
+    DispatchQueue.main.async {
+      self.logBuffer.append(line)
+      if self.logBuffer.count > 12 {
+        self.logBuffer.removeFirst()
+      }
+      self.channel.invokeMethod("onLog", arguments: self.logBuffer.joined(separator: "\n"))
+    }
+  }
+
   private func loadPrivateBluetoothManager() {
     let path = "/System/Library/PrivateFrameworks/BluetoothManager.framework/BluetoothManager"
     if dlopen(path, RTLD_NOW) != nil {
@@ -82,39 +92,51 @@ class BudsClassicAndBleManager: NSObject, CBCentralManagerDelegate, CBPeripheral
     }
   }
 
-  func inspectClassicAndBle(completion: @escaping (String) -> Void) {
-    logs.removeAll()
+  func startConnectionFlow() {
+    logBuffer.removeAll()
+    writeCharacteristics.removeAll()
 
-    // 1. Classic Bluetooth (BluetoothManager) の接続済み・ペアリング済み機器を確認
+    // 1. Classic Bluetooth (BluetoothManager) のペアリング済み・接続済み一覧を取得
     if let btMgr = btManagerInstance {
-      logs.append("[Classic BT] BluetoothManagerロード成功")
-      let connectedSel = NSSelectorFromString("connectedDevices")
-      if btMgr.responds(to: connectedSel),
-         let devices = btMgr.perform(connectedSel)?.takeUnretainedValue() as? [NSObject] {
-        logs.append("[Classic接続済数]: \(devices.count)")
+      let pairedSel = NSSelectorFromString("pairedDevices")
+      if btMgr.responds(to: pairedSel),
+         let devices = btMgr.perform(pairedSel)?.takeUnretainedValue() as? [NSObject] {
         for dev in devices {
-          let name = (dev.value(forKey: "name") as? String) ?? "名称不明"
-          let addr = (dev.value(forKey: "address") as? String) ?? "アドレス不明"
-          let connected = (dev.value(forKey: "connected") as? Bool) ?? false
-          logs.append(" - \(name) [\(addr)] connected=\(connected)")
+          let name = (dev.value(forKey: "name") as? String) ?? ""
+          if name.localizedCaseInsensitiveContains("Buds") {
+            let addr = (dev.value(forKey: "address") as? String) ?? "?"
+            let connected = (dev.value(forKey: "connected") as? Bool) ?? false
+            pushLog("[Classic] \(name) (\(addr)) conn=\(connected)")
+            // 未接続ならClassic側も接続要求を送る
+            if !connected {
+              let connSel = NSSelectorFromString("connectDevice:")
+              if btMgr.responds(to: connSel) {
+                btMgr.perform(connSel, with: dev)
+                pushLog("[Classic] 接続コマンド送信")
+              }
+            }
+          }
         }
-      } else {
-        logs.append("[Classic接続済]: 取得メソッド応答なし")
       }
-    } else {
-      logs.append("[Classic BT] ロード失敗（サンドボックス制限）")
     }
 
-    // 2. BLE側も3秒スキャンして状態ログを記録
-    if centralManager.state == .poweredOn {
-      centralManager.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
+    // 2. BLE側スキャン（タイムアウトで打ち切らず接続完了まで待機）
+    guard centralManager.state == .poweredOn else {
+      pushLog("[BLE] Bluetooth未起動 state=\(centralManager.state.rawValue)")
+      return
     }
 
-    DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
-      guard let self = self else { return }
-      self.centralManager.stopScan()
-      completion(self.logs.joined(separator: "\n"))
+    if let existing = connectedPeripheral, existing.state == .connected {
+      pushLog("[BLE] 既に接続済み -> Service探索")
+      existing.discoverServices(nil)
+      return
     }
+
+    pushLog("[BLE] Buds2をスキャン開始...")
+    centralManager.scanForPeripherals(
+      withServices: nil,
+      options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
+    )
   }
 
   func centralManagerDidUpdateState(_ central: CBCentralManager) {}
@@ -128,25 +150,33 @@ class BudsClassicAndBleManager: NSObject, CBCentralManagerDelegate, CBPeripheral
     let advName = advertisementData[CBAdvertisementDataLocalNameKey] as? String
     let name = peripheral.name ?? advName ?? ""
     if name.localizedCaseInsensitiveContains("Buds2") {
-      logs.append("[BLE検出]: \(name) state=\(peripheral.state.rawValue)")
+      centralManager.stopScan()
       connectedPeripheral = peripheral
       peripheral.delegate = self
+      pushLog("[BLE] 検出: \(name) -> 接続要求中...")
       centralManager.connect(peripheral, options: nil)
     }
   }
 
   func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
-    logs.append("[BLE接続]: 成功 -> Service探索")
+    pushLog("[BLE] 接続完了！Service探索中...")
     peripheral.discoverServices(nil)
   }
 
   func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
-    logs.append("[BLE接続]: 失敗 (\(error?.localizedDescription ?? "unknown"))")
+    pushLog("[BLE] 接続失敗: \(error?.localizedDescription ?? "unknown")")
   }
 
   func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
-    guard let services = peripheral.services else { return }
-    logs.append("[BLE Services]: \(services.map { $0.uuid.uuidString }.joined(separator: ", "))")
+    if let error = error {
+      pushLog("[BLE] Serviceエラー: \(error.localizedDescription)")
+      return
+    }
+    guard let services = peripheral.services else {
+      pushLog("[BLE] Service 0件")
+      return
+    }
+    pushLog("[BLE] Services(\(services.count)): \(services.map { $0.uuid.uuidString }.joined(separator: ","))")
     for s in services {
       peripheral.discoverCharacteristics(nil, for: s)
     }
@@ -155,9 +185,15 @@ class BudsClassicAndBleManager: NSObject, CBCentralManagerDelegate, CBPeripheral
   func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
     guard let chars = service.characteristics else { return }
     for c in chars {
+      var flags: [String] = []
+      if c.properties.contains(.read) { flags.append("R") }
+      if c.properties.contains(.write) { flags.append("W") }
+      if c.properties.contains(.writeWithoutResponse) { flags.append("WnR") }
+      if c.properties.contains(.notify) { flags.append("N") }
+      pushLog(" └ \(service.uuid.uuidString)/\(c.uuid.uuidString) [\(flags.joined(separator: ","))]")
+
       if c.properties.contains(.write) || c.properties.contains(.writeWithoutResponse) {
         writeCharacteristics.append(c)
-        logs.append("  -> W Char: \(c.uuid.uuidString)")
       }
     }
   }
@@ -192,13 +228,13 @@ class BudsClassicAndBleManager: NSObject, CBCentralManagerDelegate, CBPeripheral
   private func writePacket(_ packet: Data, label: String) -> String {
     let hex = packet.map { String(format: "%02X", $0) }.joined(separator: " ")
     guard let peripheral = connectedPeripheral, !writeCharacteristics.isEmpty else {
-      return "\(label) 未接続 | \(hex)"
+      return "\(label) 未接続(W特性:\(writeCharacteristics.count)) | \(hex)"
     }
     for c in writeCharacteristics {
       let type: CBCharacteristicWriteType = c.properties.contains(.write) ? .withResponse : .withoutResponse
       peripheral.writeValue(packet, for: c, type: type)
     }
-    return "\(label) 送信済 | \(hex)"
+    return "\(label) 送信完了(\(writeCharacteristics.count)箇所) | \(hex)"
   }
 
   private func crc16CCITT(data: [UInt8]) -> UInt16 {
